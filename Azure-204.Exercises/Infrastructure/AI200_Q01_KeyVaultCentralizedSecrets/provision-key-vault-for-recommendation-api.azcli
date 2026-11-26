@@ -1,0 +1,62 @@
+﻿# /bin/bash
+# Scenario: BlueRock retail recommendation API (Azure container Apps) read thir-party secrets from a centralized Azure Key Vault using a managed identity.
+
+RESOURCE_GROUP_NAME="'rg-bluerock-recommendation"
+KEY_VAULT_NAME="kv-bluerock-rocmmend-01"
+LOCATION="eastus"
+CONTAINER_APP_NAME="ca-recommendation-api"
+SECRET_NAME="PricingProviderApiKey"
+SECRET_EXPIRATION_DATE="2027-02-26T00:00:00Z"
+ROTATION_FUNCTION_RESOURCE_ID="/subscriptions/<subscription-id>/resourceGroups/rg-bluerock-recommendation/providers/Microsoft.Web/sites/func-secret-rotation/functions/RotatePricingProviderApiKey"
+
+# 1. Create the KeyVault with Azure RBAC authorization (no legacy policies)
+az keyvault create \
+	--name "$KEY_VAULT_NAME" \
+	--resource-group "RESOURCE_GROUP_NAME" \ 
+	--location "$LOCATION" \
+	--enable-rbac-authorization true \
+	--enable-purge-protection true
+
+# 2. Store the secret with an expiration date (drives the lifecycle / rotation)
+az keyvault secret set \
+	-vault-name "$KEY_VAULT_NAME" \
+	--name "SECRET_NAME" \
+	--value "<initial-secret-value>" \
+	--expires "$SECRET_EXPIRATION_DATE"
+
+# 3. Enable the system-assigned managed identity on the Container App
+CONTAINER_APP_PRINCIPAL_IPD=$(az containerapp identity assign \
+	--name "$CONTAINER_APP_NAME" \
+	--resource-group "$RESOURCE_GROUP_NAME" \
+	--query principalId -o tsv)
+
+KEY_VAULT_RESOURCE_ID=$(az keyvault show \
+	--name "$KEY_VAULT_NAME" \
+	--resource-group "$RESOURCE_GROUP_NAME" \
+	--query id -o tsv)
+
+# 4. Least privilege: read-only access to secret values
+az role assignment create \
+	--assignee-object-id "$CONTAINER_APP_PRINCIPAL_IPD" \
+	--assignee-principal-type "ServicePrincipal" \
+	--role "Key Vault Secrets User" \
+	--scope "$KEY_VAULT_RESOURCE_ID"
+
+# 5. Reference the Key Vault secret from Container Apps (no plain-text value)
+az containerapp secret set \
+	--name "$CONTAINER_APP_NAME" \
+	--resource-group "$RESOURCE_GROUP_NAME" \
+	--secrets "$SECRET_NAME=$KEY_VAULT_NAME/$SECRET_NAME"
+
+az containerapp update \
+	--name "$CONTAINER_APP_NAME" \
+	--resource-group "$RESOURCE_GROUP_NAME" \
+	--set-env-vars "PRICING_PROVIDER_API_KEY=$SECRET_NAME"
+
+# 6. Automated rotation: react to SecretNearExpiry (fires 30 days before expiration)
+az eventgrid event-subscription create \
+	--name "es-secret-rotation" \
+	--source-resource-id "$KEY_VAULT_RESOURCE_ID" \
+	--endpoint-type azurefunction \
+	--endpoint "$ROTATION_FUNCTION_RESOURCE_ID" \
+	--include-event-types "Microsoft.Keyvault.SecretNearExpiry"
